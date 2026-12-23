@@ -698,7 +698,9 @@ class Room:
             new_item = GroundItem(owner=owner, code=code)
             # WarRock CP1 glitches if the first id is 0. It won't even send activate packets
             # Until the client is restarted
-            new_id = len(self.ground_items) + 1
+            # 0 and 1 are also the bomb sites: the client keeps the Explosive bomb in the same list as the
+            # anti-tank mines, with its site as the id, and removes the first match
+            new_id = len(self.ground_items) + 2
             await new_item.place(room_id=new_id)
             self.ground_items[new_item.id] = new_item
 
