@@ -31,6 +31,7 @@ class ExplosivesHandler(PacketHandler):
         explosion_status = int(self.get_block(1))
         action_type = int(self.get_block(2))
         item_id = int(self.get_block(3))
+        # Bomb site for the bomb, mine id for the TMA (0 when placing it)
         bomb_site = int(self.get_block(4))
 
         # Check if we can get the player id
@@ -39,11 +40,13 @@ class ExplosivesHandler(PacketHandler):
         if this_player is None or this_player.user != user:
             return
 
-        if this_player.health <= 0 or not this_player.alive:
-            return
+        is_alive = this_player.health > 0 and this_player.alive
 
         # Actual CQC bomb
         if action_type == 0:
+            if not is_alive:
+                return
+
             if user.room.game_mode != GameMode.EXPLOSIVE:
                 return
 
@@ -63,51 +66,30 @@ class ExplosivesHandler(PacketHandler):
         # TMA bomb placement
         elif action_type == 2:
 
-            if explosion_status == 0 and this_player.branch == Classes.HEAVY:
-                item_id = await user.room.add_item(
+            if explosion_status == 0:
+                if not is_alive or this_player.branch != Classes.HEAVY:
+                    return
+
+                mine_id = await user.room.add_item(
                     owner=this_player,
                     code=item_id  # it's using numerical ids instead of item codes as with medickits
                 )
                 this_player.items_planted += 1
-
-                explosives = PacketFactory.create_packet(
-                    packet_id=PacketList.DO_BOMB_PROCESS,
-                    blocks=self.in_packet.blocks,
-                    bomb_id=bomb_site
-                )
-
-                await user.room.send(explosives.build())
-
-            # mine exploded
-            elif explosion_status == 1:
-                # Check if item exists
-                this_mine = user.room.ground_items.get(bomb_site)
-
-                if this_mine is None:
-                    return
-
-                # check if the mine is a friendly mine
-                if this_mine.owner.team == this_player.team:
-                    return
-
-                can_explode = await this_mine.activate()
-
-                if not can_explode:
-                    return
-
-                # TODO: validate if friendlies should trigger this
-                explosives = PacketFactory.create_packet(
-                    packet_id=PacketList.DO_BOMB_PROCESS,
-                    blocks=self.in_packet.blocks,
-                    bomb_id=bomb_site
-                )
-                await user.room.send(explosives.build())
             else:
-                # Removal. Should be safe to answer as is
-                # TODO: Check this
-                explosives = PacketFactory.create_packet(
-                    packet_id=PacketList.DO_BOMB_PROCESS,
-                    blocks=self.in_packet.blocks,
-                    bomb_id=bomb_site
-                )
-                await user.room.send(explosives.build())
+                # Exploded or removed. Only the owner's client reports it, even while the owner is dead
+                mine_id = bomb_site
+                this_mine = user.room.ground_items.get(mine_id)
+
+                if this_mine is None or this_mine.owner != this_player:
+                    return
+
+                # A mine explodes only once
+                if explosion_status == 1 and not await this_mine.activate():
+                    return
+
+            explosives = PacketFactory.create_packet(
+                packet_id=PacketList.DO_BOMB_PROCESS,
+                blocks=self.in_packet.blocks,
+                bomb_id=mine_id
+            )
+            await user.room.send(explosives.build())
