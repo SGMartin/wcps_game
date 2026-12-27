@@ -636,10 +636,7 @@ class Room:
 
             # Release the slot and set the player room slot to 0
             self.players[user.room_slot] = None
-            # Set the room to none and ask to update k/d as vanilla warrock did
             user.set_room(None, 0)
-            # TODO: should we call this ONLY if there were changes to the player stats?
-            await user.update_stats()
 
             if self.get_player_count() == 0:  # Empty room, destroy it
                 await self.destroy()
@@ -692,6 +689,14 @@ class Room:
             # is back to Waiting. Covers the leave button and a disconnect alike.
             await self.notify_lobby()
             await self.check_autostart()
+
+        # Update k/d as vanilla warrock did. Last and without the lock: the player is already out for
+        # everybody else, so a slow or failed query cannot leave them on the others' screens (#150)
+        # TODO: should we call this ONLY if there were changes to the player stats?
+        try:
+            await user.update_stats()
+        except Exception:
+            logging.exception(f"Could not save the stats of {user.username} leaving room {self.id}")
 
     async def add_item(self, owner: Player, code: str):
         async with self._items_lock:
@@ -793,7 +798,15 @@ class Room:
 
         # TODO: send the statistics here
         for player in players:
-            await player.end_game()
+            # They may have left while the previous ones were being saved
+            if player.user.room is not self or self.players.get(player.id) is not player:
+                continue
+
+            # One player's failure must not keep the match from ending for the rest (#150)
+            try:
+                await player.end_game()
+            except Exception:
+                logging.exception(f"Could not end the game of {player.user.username} in room {self.id}")
 
         end_game_packet = PacketFactory.create_packet(
             packet_id=PacketList.DO_GAME_RESULT,
@@ -843,8 +856,11 @@ class Room:
                     # If not goal reached, call process routine
                     await self.current_game_mode.process()
 
-                    # Check again the game mode did not end after process call
-                    if self.current_game_mode and self.current_game_mode.freeze_tick:
+                    # The process call may have ended the game, or the last player left meanwhile
+                    if self.state != gconstants.RoomStatus.PLAYING or self.current_game_mode is None:
+                        break
+
+                    if self.current_game_mode.freeze_tick:
                         self.last_tick = -1
                     else:
                         current_time = datetime.now()

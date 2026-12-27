@@ -146,6 +146,11 @@ class Player:
         # TODO: round statistics here
 
     async def end_game(self):
+        # Kept for the whole method: user.room becomes None if the player leaves
+        room = self.user.room
+        if room is None:
+            return
+
         self.vehicle_id = -1
         self.vehicle_seat = -1
 
@@ -154,7 +159,7 @@ class Player:
             self.points = 0
 
         # CQC bonus for kills
-        if self.user.room.game_mode == gconstants.GameMode.EXPLOSIVE:
+        if room.game_mode == gconstants.GameMode.EXPLOSIVE:
             self.points = self.points * 2
 
         # Add the assists as raw points. #TODO: research this
@@ -169,12 +174,12 @@ class Player:
         }
 
         # Super master bonus
-        is_super_room = self.user.room.supermaster
+        is_super_room = room.supermaster
 
         is_super_master = (
             self.user.inventory.has_item("CC02")
             and is_super_room
-            and self.id == self.user.room.master_slot
+            and self.id == room.master_slot
         )
 
         # Item bonus
@@ -234,7 +239,7 @@ class Player:
         self.xp_earned = xp_earned
         self.money_earned = money_earned
 
-        if self.id == self.user.room.master_slot:
+        if self.id == room.master_slot:
             self.ready = True
         else:
             self.ready = False
