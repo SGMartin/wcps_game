@@ -2,7 +2,16 @@ import asyncio
 import aiomysql
 import logging
 
+from pymysql.constants import ER
+from pymysql.err import OperationalError
+
 from wcps_game.config import settings
+
+# How many times a transaction is tried when MySQL picks it as the victim of a deadlock
+DEADLOCK_ATTEMPTS = 3
+DEADLOCK_BACKOFF_SECONDS = 0.05
+
+UPDATE_STATS_QUERY = "UPDATE user_stats SET kills = %s, deaths = %s WHERE id = %s"
 
 pool = None
 
@@ -460,62 +469,60 @@ async def remove_item_for_user(username: str, item_code: str) -> bool:
             return cur.rowcount > 0
 
 
-async def update_user_details(user) -> bool:
+async def _update_by_user_id(username: str, updates: list) -> bool:
+    """Run (query, values) updates in one transaction. Each query ends in WHERE id = %s and gets the
+    user's id as its last value.
+
+    users.username has no index: an update that filters or joins on it locks every row of users, so
+    two different players could deadlock. By id, only the player's own rows are locked. If MySQL
+    still reports a deadlock, the whole transaction is run again, as it asks."""
     async with pool.acquire() as connection:
         await connection.select_db(settings().database_name)
-        async with connection.cursor() as cur:
-            # First, update the 'users' table
-            update_users_query = """
-            UPDATE users
-            SET 
-                xp = %s,
-                money = %s
-            WHERE 
-                username = %s
-            """
-            await cur.execute(update_users_query, (user.xp, user.money, user.username))
 
-            # Next, update the 'user_stats' table
-            update_stats_query = """
-            UPDATE user_stats s
-            JOIN users u ON u.id = s.id
-            SET 
-                s.kills = %s,
-                s.deaths = %s
-            WHERE 
-                u.username = %s
-            """
-            await cur.execute(
-                update_stats_query, (user.stats.kills, user.stats.deaths, user.username)
-            )
+        for attempt in range(1, DEADLOCK_ATTEMPTS + 1):
+            try:
+                async with connection.cursor() as cur:
+                    await cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+                    user_result = await cur.fetchone()
 
-            # Commit the transaction to save the changes
-            await connection.commit()
+                    if not user_result:
+                        logging.error(f"User not found for username: {username}")
+                        await connection.rollback()  # the SELECT opened a transaction
+                        return False
 
-            # Check if both updates affected rows
-            return cur.rowcount > 0
+                    user_id = user_result[0]
+
+                    for query, values in updates:
+                        await cur.execute(query, (*values, user_id))
+
+                    await connection.commit()
+                    # Whether the last update affected any rows
+                    return cur.rowcount > 0
+            except Exception as e:
+                # Never give the pool back a connection with an open transaction
+                await connection.rollback()
+
+                is_deadlock = isinstance(e, OperationalError) and e.args[0] == ER.LOCK_DEADLOCK
+                if not is_deadlock or attempt == DEADLOCK_ATTEMPTS:
+                    raise
+
+                logging.warning(f"Deadlock saving {username}, attempt {attempt} of {DEADLOCK_ATTEMPTS}")
+
+            await asyncio.sleep(DEADLOCK_BACKOFF_SECONDS * attempt)
+
+
+async def update_user_details(user) -> bool:
+    return await _update_by_user_id(
+        user.username,
+        [
+            ("UPDATE users SET xp = %s, money = %s WHERE id = %s", (user.xp, user.money)),
+            (UPDATE_STATS_QUERY, (user.stats.kills, user.stats.deaths)),
+        ],
+    )
 
 
 async def update_user_stats(user) -> bool:
-    async with pool.acquire() as connection:
-        await connection.select_db(settings().database_name)
-        async with connection.cursor() as cur:
-            # Update the 'user_stats' table
-            update_stats_query = """
-            UPDATE user_stats s
-            JOIN users u ON u.id = s.id
-            SET 
-                s.kills = %s,
-                s.deaths = %s
-            WHERE 
-                u.username = %s
-            """
-            await cur.execute(
-                update_stats_query, (user.stats.kills, user.stats.deaths, user.username)
-            )
-
-            # Commit the transaction to save the changes
-            await connection.commit()
-
-            # Check if the update affected any rows
-            return cur.rowcount > 0
+    return await _update_by_user_id(
+        user.username,
+        [(UPDATE_STATS_QUERY, (user.stats.kills, user.stats.deaths))],
+    )
