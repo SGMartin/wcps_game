@@ -24,6 +24,7 @@ async def create_pool():
         user=settings().database_user,
         password=settings().database_password,
         db=settings().database_name,
+        autocommit=True,
         loop=asyncio.get_event_loop(),
     )
     return pool
@@ -244,7 +245,6 @@ async def set_inventory_items_expired(items: list) -> bool:
                 item for item in items for item in (item.database_id, item.item_code)
             ]
             await cur.execute(query, params)
-            await connection.commit()
             return cur.rowcount > 0
 
 
@@ -265,7 +265,6 @@ async def update_user_equipment(
             WHERE u.username = %s
             """
             await cur.execute(query, (new_loadout, username))
-            await connection.commit()
             return (
                 cur.rowcount > 0
             )  # Returns True if a row was updated, False otherwise
@@ -315,7 +314,6 @@ async def add_user_inventory(
                     price_cash,
                 ),
             )
-            await connection.commit()
             return (
                 cur.rowcount > 0
             )  # Returns True if a row was inserted, False otherwise
@@ -363,7 +361,6 @@ async def extend_leasing_time(username: str, item_code: str, leasing_time: int) 
             WHERE id = %s
             """
             await cur.execute(update_query, (new_leasing_seconds, inventory_id))
-            await connection.commit()
             return (
                 cur.rowcount > 0
             )  # Returns True if a row was updated, False otherwise
@@ -395,7 +392,6 @@ async def update_user_money(username: str, new_money: int) -> bool:
             WHERE id = %s
             """
             await cur.execute(update_query, (new_money, user_id))
-            await connection.commit()
             if cur.rowcount > 0:
                 return True  # Money updated successfully
             else:
@@ -431,7 +427,6 @@ async def reset_user_kd(username: str) -> bool:
             WHERE id = %s
             """
             await cur.execute(update_query, (user_id,))
-            await connection.commit()
 
             # Check if any rows were affected
             return cur.rowcount > 0
@@ -463,7 +458,6 @@ async def remove_item_for_user(username: str, item_code: str) -> bool:
             LIMIT 1
             """
             await cur.execute(update_query, (user_id, item_code))
-            await connection.commit()
 
             # Check if any rows were affected
             return cur.rowcount > 0
@@ -479,19 +473,22 @@ async def _update_by_user_id(username: str, updates: list) -> bool:
     async with pool.acquire() as connection:
         await connection.select_db(settings().database_name)
 
+        async with connection.cursor() as cur:
+            await cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+            user_result = await cur.fetchone()
+
+        if not user_result:
+            logging.error(f"User not found for username: {username}")
+            return False
+
+        user_id = user_result[0]
+
         for attempt in range(1, DEADLOCK_ATTEMPTS + 1):
+            in_transaction = False
             try:
+                await connection.begin()
+                in_transaction = True
                 async with connection.cursor() as cur:
-                    await cur.execute("SELECT id FROM users WHERE username = %s", (username,))
-                    user_result = await cur.fetchone()
-
-                    if not user_result:
-                        logging.error(f"User not found for username: {username}")
-                        await connection.rollback()  # the SELECT opened a transaction
-                        return False
-
-                    user_id = user_result[0]
-
                     for query, values in updates:
                         await cur.execute(query, (*values, user_id))
 
@@ -499,8 +496,9 @@ async def _update_by_user_id(username: str, updates: list) -> bool:
                     # Whether the last update affected any rows
                     return cur.rowcount > 0
             except Exception as e:
-                # Never give the pool back a connection with an open transaction
-                await connection.rollback()
+                if in_transaction:
+                    # Never give the pool back a connection with an open transaction
+                    await connection.rollback()
 
                 is_deadlock = isinstance(e, OperationalError) and e.args[0] == ER.LOCK_DEADLOCK
                 if not is_deadlock or attempt == DEADLOCK_ATTEMPTS:
